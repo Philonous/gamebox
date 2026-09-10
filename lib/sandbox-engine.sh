@@ -9,6 +9,8 @@
 # Optional:
 #   SB_KEEP         host dirs exposed read-WRITE and persistent (array)
 #   SB_RO           host paths exposed read-only (array)
+#   SB_MOUNT        "SRC[:DEST]" read-write binds with an explicit target (array)
+#   SB_RO_MOUNT     "SRC[:DEST]" read-only binds with an explicit target (array)
 #   SB_ENV          "NAME=VALUE" pairs set inside the sandbox (array)
 #   SB_PASS_ENV     host env var names to forward if they are set (array)
 #   SB_BWRAP_EXTRA  extra raw bwrap arguments (array)
@@ -20,10 +22,13 @@
 #   SB_NET          1/0 network at all                    (default 1)
 #   SB_VPN_PROVIDER vopono provider, empty = no VPN       (default empty)
 #   SB_VPN_SERVER   vopono server/location prefix
+#   SB_BWRAP        path to bwrap                          (default: on PATH)
 
 [[ ${SB_CMD+x}         ]] || { echo "sandbox: SB_CMD is unset" >&2; exit 1; }
 [[ ${SB_KEEP+x}        ]] || SB_KEEP=()
 [[ ${SB_RO+x}          ]] || SB_RO=()
+[[ ${SB_MOUNT+x}       ]] || SB_MOUNT=()
+[[ ${SB_RO_MOUNT+x}    ]] || SB_RO_MOUNT=()
 [[ ${SB_ENV+x}         ]] || SB_ENV=()
 [[ ${SB_PASS_ENV+x}    ]] || SB_PASS_ENV=(LANG LC_ALL TERM)
 [[ ${SB_BWRAP_EXTRA+x} ]] || SB_BWRAP_EXTRA=()
@@ -36,6 +41,7 @@
 : "${SB_NET:=1}"
 : "${SB_VPN_PROVIDER:=}"
 : "${SB_VPN_SERVER:=}"
+: "${SB_BWRAP:=$(command -v bwrap || echo bwrap)}"
 
 if [[ -n "$SB_VPN_PROVIDER" && "$SB_NET" -eq 0 ]]; then
   echo "sandbox: a VPN was requested but networking is disabled" >&2
@@ -148,6 +154,45 @@ for d in "${SB_KEEP[@]}"; do
   bwrap_args+=( --bind "$abs" "$(sandbox_dest "$abs")" )
 done
 
+# --- explicit binds: "SRC[:DEST]" --------------------------------------------
+# Split on the first colon; an empty or missing DEST falls back to the same
+# mapping --keep uses. A DEST of the form ~/x means the sandbox home.
+add_mount() {
+  # `tilde` keeps the literal ~ out of quotes, where it would neither expand
+  # (we don't want it to) nor survive shellcheck.
+  local spec="$1" flag="$2" src dest tilde='~'
+  src="${spec%%:*}"
+  dest="${spec#*:}"
+  [[ "$dest" == "$spec" ]] && dest=""
+  [[ -n "$src" ]] || { echo "sandbox: mount spec has no source: $spec" >&2; exit 1; }
+  src="$(realpath -m "$src")"
+  case "$dest" in
+    "")    dest="$(sandbox_dest "$src")" ;;
+    "$tilde"/*) dest="$SB_HOME/${dest#"$tilde"/}" ;;
+    /*)    ;;
+    *)     echo "sandbox: mount target must be absolute or ~/...: $dest" >&2; exit 1 ;;
+  esac
+  if [[ ! -e "$src" ]]; then
+    # A read-write mount is a place to put things, so create it like --keep
+    # does; a read-only one that isn't there is a mistake worth reporting.
+    if [[ "$flag" == "--bind" ]]; then
+      mkdir -p "$src"
+    else
+      echo "sandbox: no such path to mount read-only: $src" >&2
+      exit 1
+    fi
+  fi
+  bwrap_args+=( "$flag" "$src" "$dest" )
+}
+
+for m in "${SB_MOUNT[@]}"; do
+  add_mount "$m" --bind
+done
+
+for m in "${SB_RO_MOUNT[@]}"; do
+  add_mount "$m" --ro-bind
+done
+
 for kv in "${SB_ENV[@]}"; do
   bwrap_args+=( --setenv "${kv%%=*}" "${kv#*=}" )
 done
@@ -155,24 +200,56 @@ done
 bwrap_args+=( "${SB_BWRAP_EXTRA[@]}" )
 
 # --- VPN ---------------------------------------------------------------------
+# `vopono exec` takes the application as ONE argument and splits it itself with
+# shell_words, so the whole bwrap command line has to be quoted into a single
+# string. POSIX single quotes, because that is what shell_words understands
+# (printf %q can emit $'...', which it does not).
+sq() {
+  local out="" a
+  for a in "$@"; do
+    out+="'${a//\'/\'\\\'\'}' "
+  done
+  printf '%s' "${out% }"
+}
+
+# GAMEBOX_DRY_RUN=1 prints what would run instead of running it. The sandbox
+# uses --clearenv, so this never reaches the app.
+sandbox_exec() {
+  if [[ -n "${GAMEBOX_DRY_RUN:-}" ]]; then
+    # One argument per line: with a VPN the whole sandbox is a single argument
+    # to vopono, and %q on one line makes that unreadable.
+    printf '%s\n' "$@"
+    exit 0
+  fi
+  exec "$@"
+}
+
 if [[ -z "$SB_VPN_PROVIDER" ]]; then
-  exec bwrap "${bwrap_args[@]}" -- "${SB_CMD[@]}"
+  sandbox_exec "$SB_BWRAP" "${bwrap_args[@]}" -- "${SB_CMD[@]}"
 fi
 
-if [[ "$SB_VPN_PROVIDER" == "mullvad" ]]; then
-  CFGDIR="${XDG_CONFIG_HOME:-$HOME/.config}/vopono"
-  mkdir -p "$CFGDIR/mv/wireguard"
+# vopono keeps its provider config (server lists, keys, credentials) in
+# ~/.config/vopono/<provider>. There is no way to hand it an account number
+# non-interactively, so `vopono sync` has to be run once by hand -- doing it
+# from here would just prompt in the middle of every launch.
+if [[ -z "${GAMEBOX_DRY_RUN:-}" ]]; then
+  # vopono abbreviates the provider in its config layout; only check the
+  # provider subdirectory for the ones whose name we actually know.
+  case "$SB_VPN_PROVIDER" in
+    mullvad) vpn_dir="/mv" ;;
+    *)       vpn_dir="" ;;
+  esac
+  CFGDIR="${XDG_CONFIG_HOME:-$HOME/.config}/vopono$vpn_dir"
+  if ! find "$CFGDIR" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
+    cat >&2 <<EOF
+sandbox: vopono has no synced $SB_VPN_PROVIDER config ($CFGDIR is empty or missing).
 
-  # Export MULLVAD_ACCOUNT so vopono can generate + upload a WireGuard keypair.
-  # The first `vopono sync` may still prompt for protocol/port once, then caches.
-  if [[ -n "${MULLVAD_ACCOUNT:-}" ]]; then
-    printf '%s\n' "$MULLVAD_ACCOUNT" > "$CFGDIR/mv/mullvad_account.txt"
-    chmod 600 "$CFGDIR/mv/mullvad_account.txt"
-  fi
+Run this once, interactively -- it asks for your account and caches the server
+list and keys, and everything after that is non-interactive:
 
-  # Refresh server list + keys on first use, then weekly.
-  if ! find "$CFGDIR/mv/wireguard" -name '*.conf' -mtime -7 2>/dev/null | grep -q .; then
-    vopono sync mullvad
+    $(command -v vopono || echo vopono) sync $SB_VPN_PROVIDER
+EOF
+    exit 1
   fi
 fi
 
@@ -180,8 +257,9 @@ server_args=()
 [[ -n "$SB_VPN_SERVER" ]] && server_args=( --server "$SB_VPN_SERVER" )
 
 # vopono creates/enters the VPN netns (via sudo), then runs bwrap inside it.
-exec vopono exec \
+# sudo resets PATH, so bwrap is given as an absolute path.
+sandbox_exec vopono exec \
   --provider "$SB_VPN_PROVIDER" \
   --protocol wireguard \
   "${server_args[@]}" \
-  -- bwrap "${bwrap_args[@]}" -- "${SB_CMD[@]}"
+  -- "$(sq "$SB_BWRAP" "${bwrap_args[@]}" -- "${SB_CMD[@]}")"

@@ -19,6 +19,9 @@ forced through a Mullvad-only network namespace.
 nix run github:you/gamebox#firefox        # the bundled example
 ```
 
+The VPN variants need `vopono sync` run once first — see [one-time VPN
+setup](#one-time-vpn-setup).
+
 ## Using the library
 
 ```nix
@@ -38,7 +41,8 @@ nix run github:you/gamebox#firefox        # the bundled example
 
 That produces a `firefox` binary you can `nix profile install`, drop into
 `environment.systemPackages`, or run directly. Arguments are passed through, so
-`firefox --new-window https://example.com` works as usual.
+`firefox --new-window https://example.com` works as usual — plus a few sandbox
+flags of its own, below.
 
 There's also an overlay, if you'd rather work from `pkgs`:
 
@@ -66,12 +70,79 @@ environment.systemPackages = [
 | `audio` / `gpu` | `gui` | PipeWire / `/dev/dri` access. |
 | `net` | `true` | Whether the sandbox has a network at all. |
 | `vpn` | `null` | `{ provider = "mullvad"; server = "se"; }` to force egress through a VPN netns. |
+| `runtimeOverrides` | `true` | Accept `--mount`/`--server`/`--exec` at run time (see below). |
+| `home` | `"/home/user"` | Home directory inside the sandbox. |
 | `extraBwrapArgs` | `[ ]` | Raw extra `bwrap` arguments, e.g. `[ "--seccomp" … ]`. |
 
 `keep` and `readOnly` entries are expanded by the wrapper's shell **at run time**,
 so `"$HOME/Downloads"` resolves per user rather than being baked into the store.
 Paths under `$HOME` appear at the same relative path inside the sandbox
 (`$HOME/.mozilla` → `/home/user/.mozilla`); anything else keeps its absolute path.
+
+### Runtime overrides
+
+A wrapper is a fixed sandbox, but you don't have to rebuild it to poke a hole in
+it or change the exit node for one run. These are handled by the wrapper itself
+when they come **first** on the command line; everything after the first
+unrecognised argument goes to the app untouched:
+
+```sh
+nix run '.#firefox-vpn' -- --server gb                     # different Mullvad exit
+nix run '.#firefox-vpn' -- --mount ~/tmp:~/tmp             # extra read-write dir
+nix run '.#firefox' -- --ro-mount ~/Pictures https://…     # …and normal app args
+nix run '.#firefox-vpn' -- --exec bash                      # a shell in the sandbox
+nix run '.#firefox' -- --sandbox-help                      # list these
+```
+
+(The first `--` is `nix run`'s, separating flags for `nix` from arguments to the
+program. Installed wrappers just take `firefox --mount …`.)
+
+| Flag | Meaning |
+|------|---------|
+| `--mount SRC[:DEST]` | Bind `SRC` read-write. Repeatable. Created if missing. |
+| `--ro-mount SRC[:DEST]` | The same, read-only. Repeatable. |
+| `--server PREFIX` | Override the VPN exit location. Only on wrappers with a `vpn`. |
+| `--exec CMD [args...]` | Run `CMD` instead of the app, in the same sandbox. |
+| `--vpn-sync` | Run vopono's one-time interactive setup. VPN wrappers only. |
+| `--vpn-servers [args]` | List the locations `--server` accepts. VPN wrappers only. |
+| `--sandbox-help` | List the above (the app keeps its own `--help`). |
+| `--` | Stop parsing; pass everything else to the app. |
+
+`DEST` defaults to the same mapping `keep` uses — under the sandbox home for
+sources under `$HOME`, the same absolute path otherwise — and may be written
+`~/x` to mean the sandbox home explicitly. Note that your shell expands a
+leading `~` but not one after the colon, so `--mount ~/tmp:~/tmp` gives you
+`/home/you/tmp` at `/home/user/tmp`.
+
+`--exec` runs a command in place of the app with the same binds, environment and
+VPN namespace, which is the quick way to see what the app is really looking at:
+
+```sh
+nix run '.#firefox' -- --exec ls -la /home/user
+nix run '.#firefox-vpn' -- --exec cat /etc/resolv.conf
+```
+
+`bash` and coreutils are added to the sandbox `PATH` for `--exec` only, so a
+debug shell has the basics even when the app's own closure is tiny — for
+anything else (`curl`, `strace`, …) add it to `runtimeInputs`, or call it by
+store path. Everything after `--exec` goes to that command, not to the wrapper.
+
+An interactive `--exec bash` reports `no job control in this shell`: the sandbox
+runs with `--new-session`, which is what stops a process inside from injecting
+keystrokes into your real terminal. The shell works; only `fg`/`bg`/`^Z` don't.
+
+To see the resulting `bwrap`/`vopono` command line instead of running it — handy
+when a mount doesn't land where you expected — set `GAMEBOX_DRY_RUN=1`:
+
+```sh
+GAMEBOX_DRY_RUN=1 nix run '.#firefox-vpn' -- --mount ~/tmp:~/scratch
+```
+
+**These flags are as trusted as whoever invokes the wrapper.** That's fine when
+you type the command, but a wrapper registered as a `.desktop` handler or a
+URL handler gets its argv from other programs, and `--mount /:/host` would be a
+way out of the sandbox. Build those with `runtimeOverrides = false`, which
+compiles the whole parser out; the wrapper then passes every argument to the app.
 
 ## The bundled examples
 
@@ -80,13 +151,41 @@ packages.firefox      # Downloads + browser profile persist, everything else is 
 packages.firefox-vpn  # the same, but Mullvad-only (Sweden exit) with a killswitch
 ```
 
-`firefox-vpn` needs a Mullvad account on first run; it syncs the server list and
-generates a WireGuard key, and `sudo` is used once to create the namespace
-(everything after that runs unprivileged):
+### Choosing a VPN location
+
+`--server` (and the `vpn.server` build option) takes a **prefix** of a vopono
+server config name, so `se`, `se-mma`, and `se-mma-wg-001` are all valid and
+increasingly specific. The list comes from the synced server list:
 
 ```sh
-export MULLVAD_ACCOUNT=0000111122223333
-nix run .#firefox-vpn
+nix run '.#firefox-vpn' -- --vpn-servers                  # everything
+nix run '.#firefox-vpn' -- --vpn-servers --country finland
+nix run '.#firefox-vpn' -- --vpn-servers --prefix fi
+```
+
+(that's `vopono servers mullvad …`, run with the vopono the wrapper itself uses;
+it needs the one-time sync below to have happened first.)
+
+### One-time VPN setup
+
+vopono keeps its provider config (server list, WireGuard keys, account number)
+in `~/.config/vopono`, and there is no way to hand it an account number
+non-interactively — so run its sync once, by hand:
+
+```sh
+nix run '.#firefox-vpn' -- --vpn-sync     # == vopono sync mullvad
+```
+
+It asks for your Mullvad account number, generates and uploads a WireGuard
+keypair, and caches the server list. Everything after that is non-interactive.
+A wrapper that finds no synced config says so and points at this command rather
+than starting a sync mid-launch.
+
+Each run then uses `sudo` once to create the network namespace; the app itself
+runs unprivileged.
+
+```sh
+nix run '.#firefox-vpn'
 ```
 
 ## Ad-hoc use: the `vpn-sandbox` CLI
@@ -94,6 +193,7 @@ nix run .#firefox-vpn
 For one-offs, where building a wrapper isn't worth it:
 
 ```sh
+nix run . -- --sync                               # one-time vopono setup
 nix run . -- -s se -k ~/Downloads -- some-app     # Mullvad, Sweden exit
 nix run . -- --no-vpn -k ~/Projects/thing -- some-app
 nix run . -- --no-net --headless                  # isolated offline shell
@@ -104,9 +204,12 @@ nix run . -- --no-net --headless                  # isolated offline shell
 | `-s, --server PREFIX` | Mullvad location (`se`, `gb`, `us`, …). Random if unset. |
 | `-k, --keep DIR` | Expose a host dir read-write + persistent. Repeatable. |
 | `-r, --ro PATH` | Expose a host path read-only. Repeatable. |
+| `-m, --mount SRC[:DEST]` | Bind read-write at an explicit target. Repeatable. |
+| `--ro-mount SRC[:DEST]` | The same, read-only. Repeatable. |
 | `--no-vpn` | Use the host network directly. |
 | `--no-net` | No network at all. |
 | `--headless` | Drop X11/Wayland/PipeWire/GPU for maximum isolation. |
+| `--sync` | Run vopono's one-time interactive Mullvad setup, then exit. |
 
 The CLI has no build-time knowledge of the app, so `PATH` inside is
 `/run/current-system/sw/bin` — the command has to be in `environment.systemPackages`
@@ -123,8 +226,10 @@ The CLI has no build-time knowledge of the app, so `PATH` inside is
 - **No D-Bus** is exposed. Some apps lose portals, notifications, or
   single-instance behaviour; add a bind via `extraBwrapArgs` if you need it, and
   understand that a session bus is a large hole in the sandbox.
-- **First VPN run may prompt** during `vopono sync` (protocol/port) — accept the
-  WireGuard defaults; it's cached afterwards.
+- **`vopono sync` is interactive and must be run once** per provider before any
+  VPN wrapper works (`--vpn-sync`, or `vpn-sandbox --sync`). Wrappers never run
+  it for you: a sync prompting halfway through a launch is how you end up
+  re-entering your account number every time.
 - **DNS/leak check:** with a `vpn`, visit `mullvad.net/check` on first use to
   confirm there's no DNS/WebRTC leak.
 - **Further hardening:** `extraBwrapArgs = [ "--seccomp" … ]`, and run really
@@ -140,4 +245,5 @@ The CLI has no build-time knowledge of the app, so `PATH` inside is
 |------|------|
 | `lib/default.nix` | `mkSandboxedApp` — builds the wrapper derivation. |
 | `lib/sandbox-engine.sh` | Shared runtime: turns the `SB_*` config into a `bwrap`/`vopono` invocation. |
+| `lib/wrapper-args.sh` | The `--mount`/`--server`/`--exec` parser compiled into each wrapper. |
 | `vpn-sandbox.sh` | Argument parsing for the ad-hoc CLI; the engine is appended at build time. |

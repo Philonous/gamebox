@@ -3,11 +3,16 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = { self, nixpkgs }:
+  outputs =
+    { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
-    in {
+    in
+    {
       # --- the library -------------------------------------------------------
       # gamebox.lib.mkSandboxedApp { pkgs; package; keep; ... } -> wrapped binary
       lib = import ./lib { lib = nixpkgs.lib; };
@@ -27,18 +32,27 @@
         firefox = self.lib.mkSandboxedApp {
           inherit pkgs;
           package = pkgs.firefox;
-          keep = [ "$HOME/Downloads" "$HOME/.mozilla" ];
+          keep = [
+            "$HOME/Downloads"
+            "$HOME/.mozilla"
+          ];
         };
 
-        # The same Firefox, with all egress forced through Mullvad (Sweden exit)
+        # The same Firefox, with all egress forced through Mullvad
         # and a killswitch: no network at all if the tunnel drops.
-        # Needs MULLVAD_ACCOUNT in the environment on first run.
+        # `firefox-vpn --vpn-sync` once first; `--vpn-servers` lists locations.
         firefox-vpn = self.lib.mkSandboxedApp {
           inherit pkgs;
           name = "firefox-vpn";
           package = pkgs.firefox;
-          keep = [ "$HOME/Downloads" "$HOME/.mozilla-vpn" ];
-          vpn = { provider = "mullvad"; server = "se"; };
+          keep = [
+            "$HOME/Downloads"
+            "$HOME/.mozilla-vpn"
+          ];
+          vpn = {
+            provider = "mullvad";
+            server = "fi";
+          };
         };
 
         # --- the ad-hoc CLI ----------------------------------------------------
@@ -54,8 +68,7 @@
             coreutils
             findutils
           ];
-          text = builtins.readFile ./vpn-sandbox.sh
-            + builtins.readFile ./lib/sandbox-engine.sh;
+          text = builtins.readFile ./vpn-sandbox.sh + builtins.readFile ./lib/sandbox-engine.sh;
           meta.mainProgram = "vpn-sandbox";
         };
       });
@@ -79,7 +92,13 @@
       # `nix develop` gives you the raw tools if you'd rather compose by hand.
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ vopono wireguard-tools bubblewrap iproute2 shellcheck ];
+          packages = with pkgs; [
+            vopono
+            wireguard-tools
+            bubblewrap
+            iproute2
+            shellcheck
+          ];
         };
       });
     };

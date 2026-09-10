@@ -1,5 +1,8 @@
 * Sandboxing for potentially badly behaved apps
-* Don't work from this system's particulars, don't poke around in the environment
+* You are in an isolated environment without access to user data
 * If you hit and work around snags please leave a note in the Claude Notes section, keep those notes as short as possible
 
 [Claude Notes]
+* `vopono exec` takes the whole command as ONE shell-quoted argument (it splits with shell_words); passing argv directly fails with "unexpected argument".
+* `vopono sync` is interactive-only — there is no flag for the account number, so wrappers must not run it automatically.
+* Generated shell assignments must be explicitly quoted: `lib.escapeShellArg` leaves bare words bare, and shellcheck fails the build (SC1010) when the value is a keyword — Mullvad has `fi`, `do` and `in` regions.
