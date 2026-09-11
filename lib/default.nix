@@ -1,14 +1,52 @@
 { lib }:
 
 let
-  # Keep/read-only paths are expanded by the wrapper's shell at runtime, so
+  # Mount sources and targets are expanded by a shell at runtime, so
   # "$HOME/Downloads" resolves per-user instead of being baked in at build time.
-  # Everything that would let a path break out of its double quotes is rejected.
-  unsafeBits = [ "\"" "\\" "`" "$(" ";" "\n" ];
-  shellPath = attr: p:
+  # Everything that would let a path break out of its double quotes is rejected,
+  # along with ":", which separates SRC from DEST.
+  unsafeBits = [ "\"" "\\" "`" "$(" ";" ":" "\n" ];
+  checkPath = attr: p:
     assert lib.assertMsg (lib.all (bad: !lib.hasInfix bad p) unsafeBits)
       "mkSandboxedApp: ${attr} entry ${lib.strings.escapeNixString p} contains characters that are not allowed in a sandbox path";
-    ''"${p}"'';
+    p;
+
+  mountKeys = [ "src" "dest" "try" ];
+
+  # A leading ~ is a synonym for $HOME on both sides. It has to become one here:
+  # a tilde inside the double quotes of a generated assignment would not expand,
+  # and shellcheck fails the build over it (SC2088).
+  expandTilde = p:
+    if p == "~" then "$HOME"
+    else if lib.hasPrefix "~/" p then "$HOME/" + lib.removePrefix "~/" p
+    else p;
+
+  # A mount entry is either a plain string -- the same path on both sides -- or
+  # { src; dest ? src; try ? false; }. Unknown keys are an error: a typo in a
+  # sandbox definition must not fail open.
+  mountEntry = attr: e:
+    if lib.isString e then { src = expandTilde e; dest = expandTilde e; try = false; }
+    else if !(lib.isAttrs e) then
+      throw "mkSandboxedApp: ${attr} entry must be a string or an attrset, got ${builtins.typeOf e}"
+    else
+      let unknown = lib.subtractLists mountKeys (lib.attrNames e); in
+      assert lib.assertMsg (unknown == [ ])
+        "mkSandboxedApp: ${attr} entry has unknown key(s) ${lib.concatStringsSep ", " unknown}; expected one of ${lib.concatStringsSep ", " mountKeys}";
+      assert lib.assertMsg (e ? src) "mkSandboxedApp: ${attr} entry has no `src`";
+      {
+        src = expandTilde e.src;
+        dest = expandTilde (e.dest or e.src);
+        try = e.try or false;
+      };
+
+  # The whole SRC:DEST spec is one double-quoted word, but the two halves are
+  # expanded in different places: "$HOME" in SRC is expanded by the wrapper's
+  # shell and so means the HOST home, while "$HOME" in DEST is escaped to reach
+  # the engine literally, which expands it against the SANDBOX home instead.
+  # (Escaping beats single-quoting DEST: shellcheck flags a literal $ inside
+  # single quotes as SC2016 and writeShellApplication fails the build.)
+  mountSpec = attr: m:
+    ''"${checkPath attr m.src}:${lib.replaceStrings [ "$" ] [ "\\$" ] (checkPath attr m.dest)}"'';
 
   bashArray = name: values: "${name}=( ${lib.concatStringsSep " " values} )";
 
@@ -29,7 +67,10 @@ rec {
        mkSandboxedApp {
          inherit pkgs;
          package = pkgs.firefox;
-         keep = [ "$HOME/Downloads" "$HOME/.mozilla" ];
+         mount = [
+           "$HOME/Downloads"
+           { src = "$HOME/.mozilla-vpn"; dest = "$HOME/.mozilla"; }
+         ];
        }
   */
   mkSandboxedApp =
@@ -44,13 +85,16 @@ rec {
     , # Extra packages to put on PATH *inside* the sandbox.
       runtimeInputs ? [ ]
     , # Host dirs exposed read-write and persistent, e.g. "$HOME/Downloads".
-      # Paths under $HOME appear at the same relative path in the sandbox home.
-      # Created on the host if missing.
-      keep ? [ ]
-    , # Host paths exposed read-only. Same path mapping as `keep`.
-      readOnly ? [ ]
-    , # Home directory inside the sandbox. Kept paths under the host $HOME are
-      # mapped to the same relative path under it.
+      # Each entry is a path, or { src; dest ? src; } to put it somewhere else
+      # inside the sandbox. `src` is resolved against the HOST home and `dest`
+      # against the SANDBOX home, so "$HOME" and "~" mean different directories
+      # on either side. Sources are created on the host if missing.
+      mount ? [ ]
+    , # Host paths exposed read-only. Same shape and mapping as `mount`, but a
+      # source that does not exist is an error unless the entry sets
+      # `try = true`, which skips the bind instead.
+      roMount ? [ ]
+    , # Home directory inside the sandbox, and what "$HOME" in a `dest` means.
       home ? "/home/user"
     , # Environment set inside the sandbox: { VAR = "value"; }.
       env ? { }
@@ -65,14 +109,21 @@ rec {
     , # null, or { provider = "mullvad"; server = "se"; } to force all egress
       # through a vopono-managed VPN namespace with a killswitch.
       vpn ? null
-    , # Whether the wrapper accepts --mount/--ro-mount/--server/--exec at the
+    , # Whether the wrapper accepts --mount/--ro-mount/--server/--run at the
       # front of its command line. See the README before turning this off (or
       # leaving it on for a wrapper that other programs invoke).
       runtimeOverrides ? true
     , # Raw extra arguments appended to the bwrap invocation.
       extraBwrapArgs ? [ ]
     , meta ? { }
+      # Removed. Silently ignoring these would build a wrapper with no binds.
+    , keep ? null
+    , readOnly ? null
     }:
+    assert lib.assertMsg (keep == null)
+      "mkSandboxedApp: `keep` is now `mount`, which also takes { src; dest; } to bind a host dir somewhere else in the sandbox";
+    assert lib.assertMsg (readOnly == null)
+      "mkSandboxedApp: `readOnly` is now `roMount`, which also takes { src; dest; try; }";
     let
       mainProgram =
         if command != null then builtins.head command
@@ -88,8 +139,19 @@ rec {
 
       innerPath = lib.makeBinPath (lib.optional (package != null) package ++ runtimeInputs);
 
-      # Only put on PATH by --exec, so a debug shell has the basics to hand.
+      # Only put on PATH by --run, so a debug shell has the basics to hand.
       debugPath = lib.makeBinPath (with pkgs; [ bashInteractive coreutils ]);
+
+      mountEntries = map (mountEntry "mount") mount;
+      roEntries = map (mountEntry "roMount") roMount;
+
+      # `try` entries go in their own array because they need --ro-bind-try
+      # rather than --ro-bind. That puts them after the strict ones whatever the
+      # list order, which only shows up if two read-only binds overlap.
+      rwSpec = m:
+        assert lib.assertMsg (!m.try)
+          "mkSandboxedApp: mount entry ${lib.strings.escapeNixString m.src} sets `try`, which only applies to roMount -- read-write sources are created if they are missing";
+        mountSpec "mount" m;
 
       vpnProvider = if vpn == null then "" else vpn.provider or "mullvad";
       vpnServer = if vpn == null then "" else (vpn.server or "");
@@ -100,10 +162,9 @@ rec {
         "# --- generated by gamebox mkSandboxedApp ---"
         "SB_NAME=${shQuote wrapperName}"
         (bashArray "SB_ARGV" (map shQuote argv))
-        (bashArray "SB_KEEP" (map (shellPath "keep") keep))
-        (bashArray "SB_RO" (map (shellPath "readOnly") readOnly))
-        (bashArray "SB_MOUNT" [ ])
-        (bashArray "SB_RO_MOUNT" [ ])
+        (bashArray "SB_MOUNT" (map rwSpec mountEntries))
+        (bashArray "SB_RO_MOUNT" (map (mountSpec "roMount") (lib.filter (m: !m.try) roEntries)))
+        (bashArray "SB_RO_MOUNT_TRY" (map (mountSpec "roMount") (lib.filter (m: m.try) roEntries)))
         (bashArray "SB_ENV" (lib.mapAttrsToList (k: v: shQuote "${k}=${toString v}") env))
         (bashArray "SB_PASS_ENV" (map shQuote passEnv))
         (bashArray "SB_BWRAP_EXTRA" (map shQuote extraBwrapArgs))

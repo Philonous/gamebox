@@ -7,15 +7,15 @@
 # Required:
 #   SB_CMD          argv to run inside the sandbox (array)
 # Optional:
-#   SB_KEEP         host dirs exposed read-WRITE and persistent (array)
-#   SB_RO           host paths exposed read-only (array)
-#   SB_MOUNT        "SRC[:DEST]" read-write binds with an explicit target (array)
-#   SB_RO_MOUNT     "SRC[:DEST]" read-only binds with an explicit target (array)
+#   SB_MOUNT        "SRC[:DEST]" read-write binds, source created if missing
+#   SB_RO_MOUNT     "SRC[:DEST]" read-only binds, missing source is an error
+#   SB_RO_MOUNT_TRY "SRC[:DEST]" read-only binds, missing source is skipped
 #   SB_ENV          "NAME=VALUE" pairs set inside the sandbox (array)
 #   SB_PASS_ENV     host env var names to forward if they are set (array)
 #   SB_BWRAP_EXTRA  extra raw bwrap arguments (array)
 #   SB_PATH         PATH inside the sandbox
-#   SB_HOME         home dir inside the sandbox           (default /home/user)
+#   SB_HOME         home dir inside the sandbox, and what "$HOME" in a DEST
+#                   means                                 (default /home/user)
 #   SB_GUI          1/0 X11 + Wayland access              (default 1)
 #   SB_AUDIO        1/0 PipeWire/Pulse access             (default $SB_GUI)
 #   SB_GPU          1/0 /dev/dri access                   (default $SB_GUI)
@@ -24,14 +24,13 @@
 #   SB_VPN_SERVER   vopono server/location prefix
 #   SB_BWRAP        path to bwrap                          (default: on PATH)
 
-[[ ${SB_CMD+x}         ]] || { echo "sandbox: SB_CMD is unset" >&2; exit 1; }
-[[ ${SB_KEEP+x}        ]] || SB_KEEP=()
-[[ ${SB_RO+x}          ]] || SB_RO=()
-[[ ${SB_MOUNT+x}       ]] || SB_MOUNT=()
-[[ ${SB_RO_MOUNT+x}    ]] || SB_RO_MOUNT=()
-[[ ${SB_ENV+x}         ]] || SB_ENV=()
-[[ ${SB_PASS_ENV+x}    ]] || SB_PASS_ENV=(LANG LC_ALL TERM)
-[[ ${SB_BWRAP_EXTRA+x} ]] || SB_BWRAP_EXTRA=()
+[[ ${SB_CMD+x}          ]] || { echo "sandbox: SB_CMD is unset" >&2; exit 1; }
+[[ ${SB_MOUNT+x}        ]] || SB_MOUNT=()
+[[ ${SB_RO_MOUNT+x}     ]] || SB_RO_MOUNT=()
+[[ ${SB_RO_MOUNT_TRY+x} ]] || SB_RO_MOUNT_TRY=()
+[[ ${SB_ENV+x}          ]] || SB_ENV=()
+[[ ${SB_PASS_ENV+x}     ]] || SB_PASS_ENV=(LANG LC_ALL TERM)
+[[ ${SB_BWRAP_EXTRA+x}  ]] || SB_BWRAP_EXTRA=()
 
 : "${SB_PATH:=/run/current-system/sw/bin:/bin}"
 : "${SB_HOME:=/home/user}"
@@ -49,8 +48,9 @@ if [[ -n "$SB_VPN_PROVIDER" && "$SB_NET" -eq 0 ]]; then
 fi
 
 # Map a host path to its location inside the sandbox: anything under the host
-# $HOME lands at the same relative path under the sandbox home (so -k ~/Downloads
+# $HOME lands at the same relative path under the sandbox home (so ~/Downloads
 # shows up as ~/Downloads inside), everything else keeps its absolute path.
+# This is what a mount spec with no explicit DEST falls back to.
 sandbox_dest() {
   local abs
   abs="$(realpath -m "$1")"
@@ -142,45 +142,42 @@ if [[ "$SB_AUDIO" -eq 1 ]]; then
   )
 fi
 
-# --- read-only host paths ----------------------------------------------------
-for p in "${SB_RO[@]}"; do
-  bwrap_args+=( --ro-bind-try "$p" "$(sandbox_dest "$p")" )
-done
-
-# --- persistent kept directories (read-write) --------------------------------
-for d in "${SB_KEEP[@]}"; do
-  abs="$(realpath -m "$d")"
-  mkdir -p "$abs"
-  bwrap_args+=( --bind "$abs" "$(sandbox_dest "$abs")" )
-done
-
-# --- explicit binds: "SRC[:DEST]" --------------------------------------------
-# Split on the first colon; an empty or missing DEST falls back to the same
-# mapping --keep uses. A DEST of the form ~/x means the sandbox home.
+# --- binds: "SRC[:DEST]" -----------------------------------------------------
+# Split on the first colon; a path may not contain one. SRC is resolved against
+# the HOST filesystem and DEST against the SANDBOX home, so "~" and "$HOME" mean
+# different directories on either side of the colon and
+# "$HOME/.mozilla-vpn:$HOME/.mozilla" binds one host dir where the app looks for
+# another. An empty or missing DEST falls back to sandbox_dest's mapping.
 add_mount() {
-  # `tilde` keeps the literal ~ out of quotes, where it would neither expand
-  # (we don't want it to) nor survive shellcheck.
-  local spec="$1" flag="$2" src dest tilde='~'
+  # The literals live in variables because a bare ~ would not survive quoting
+  # and a literal $HOME in the source trips shellcheck (SC2016).
+  local spec="$1" flag="$2" src dest tilde='~' home_var="\$HOME" home_brace="\${HOME}"
   src="${spec%%:*}"
   dest="${spec#*:}"
   [[ "$dest" == "$spec" ]] && dest=""
   [[ -n "$src" ]] || { echo "sandbox: mount spec has no source: $spec" >&2; exit 1; }
+  case "$src" in
+    "$tilde")   src="$HOME" ;;
+    "$tilde"/*) src="$HOME/${src#"$tilde"/}" ;;
+  esac
   src="$(realpath -m "$src")"
   case "$dest" in
-    "")    dest="$(sandbox_dest "$src")" ;;
-    "$tilde"/*) dest="$SB_HOME/${dest#"$tilde"/}" ;;
-    /*)    ;;
-    *)     echo "sandbox: mount target must be absolute or ~/...: $dest" >&2; exit 1 ;;
+    "")                                 dest="$(sandbox_dest "$src")" ;;
+    "$tilde"|"$home_var"|"$home_brace") dest="$SB_HOME" ;;
+    "$tilde"/*)                         dest="$SB_HOME/${dest#"$tilde"/}" ;;
+    "$home_var"/*)                      dest="$SB_HOME/${dest#"$home_var"/}" ;;
+    "$home_brace"/*)                    dest="$SB_HOME/${dest#"$home_brace"/}" ;;
+    /*)                                 ;;
+    *) echo "sandbox: mount target must be absolute, ~/... or \$HOME/...: $dest" >&2; exit 1 ;;
   esac
   if [[ ! -e "$src" ]]; then
-    # A read-write mount is a place to put things, so create it like --keep
-    # does; a read-only one that isn't there is a mistake worth reporting.
-    if [[ "$flag" == "--bind" ]]; then
-      mkdir -p "$src"
-    else
-      echo "sandbox: no such path to mount read-only: $src" >&2
-      exit 1
-    fi
+    case "$flag" in
+      # A read-write mount is a place to put things, so create it.
+      --bind)        mkdir -p "$src" ;;
+      # `try` asked for a missing source to be skipped rather than reported.
+      --ro-bind-try) return ;;
+      *) echo "sandbox: no such path to mount read-only: $src" >&2; exit 1 ;;
+    esac
   fi
   bwrap_args+=( "$flag" "$src" "$dest" )
 }
@@ -191,6 +188,10 @@ done
 
 for m in "${SB_RO_MOUNT[@]}"; do
   add_mount "$m" --ro-bind
+done
+
+for m in "${SB_RO_MOUNT_TRY[@]}"; do
+  add_mount "$m" --ro-bind-try
 done
 
 for kv in "${SB_ENV[@]}"; do

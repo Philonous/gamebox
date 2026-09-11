@@ -4,7 +4,7 @@ vpn-sandbox — run an ad-hoc command in a bubblewrap sandbox, optionally with a
 egress forced through a Mullvad-only network namespace.
 
 Mount/PID/IPC/user/cgroup namespaces are isolated; the host filesystem is
-read-only or hidden except for the dirs you explicitly --keep. With the VPN on
+read-only or hidden except for the paths you explicitly --mount. With the VPN on
 (the default), vopono's killswitch means no LAN, no direct internet, and no
 network at all if the tunnel drops.
 
@@ -21,14 +21,15 @@ number and caches the server list and keys):
 
 Options:
   -s, --server PREFIX   Mullvad location prefix (se, gb, us, ...). Random if unset.
-  -k, --keep DIR        Expose a host dir read-WRITE and persistent. Repeatable.
-                        Dirs under $HOME land at the same path in the sandbox
-                        (e.g. -k ~/Downloads -> ~/Downloads inside). Created if
-                        missing.
-  -r, --ro PATH         Expose a host path read-only. Repeatable.
-  -m, --mount SRC[:DEST]  Bind SRC read-write at an explicit DEST inside the
-                        sandbox (DEST may start with ~/). Repeatable.
-      --ro-mount SRC[:DEST]  The same, read-only.
+  -m, --mount SRC[:DEST]  Expose the host path SRC read-WRITE and persistent,
+                        created if missing. SRC is a host path; DEST is a path
+                        inside the sandbox, where ~/ and $HOME/ mean the sandbox
+                        home. DEST defaults to the same path under the sandbox
+                        home for sources under your $HOME (so -m ~/Downloads ->
+                        ~/Downloads inside), else the same absolute path.
+                        Repeatable.
+      --ro-mount SRC[:DEST]      The same, read-only. The source must exist.
+      --ro-mount-try SRC[:DEST]  The same, but skipped if SRC does not exist.
       --sync            Run vopono's one-time interactive Mullvad setup, then exit.
       --no-vpn          Skip the VPN; use the host network directly.
       --no-net          No network at all.
@@ -47,25 +48,23 @@ SB_VPN_PROVIDER=mullvad
 SB_VPN_SERVER="${VPN_SERVER:-}"
 SB_GUI=1
 SB_NET=1
-SB_KEEP=()
-SB_RO=()
 SB_MOUNT=()
 SB_RO_MOUNT=()
+SB_RO_MOUNT_TRY=()
 SB_CMD=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -s|--server)  SB_VPN_SERVER="$2"; shift 2 ;;
-    -k|--keep)    SB_KEEP+=("$2"); shift 2 ;;
-    -r|--ro)      SB_RO+=("$2"); shift 2 ;;
-    -m|--mount)   SB_MOUNT+=("$2"); shift 2 ;;
-    --ro-mount)   SB_RO_MOUNT+=("$2"); shift 2 ;;
-    --sync)       exec vopono sync mullvad ;;
-    --no-vpn)     SB_VPN_PROVIDER=""; shift ;;
-    --no-net)     SB_VPN_PROVIDER=""; SB_NET=0; shift ;;
-    --headless)   SB_GUI=0; shift ;;
-    -h|--help)    usage; exit 0 ;;
-    --)           shift; SB_CMD=("$@"); break ;;
+    -s|--server)     SB_VPN_SERVER="$2"; shift 2 ;;
+    -m|--mount)      SB_MOUNT+=("$2"); shift 2 ;;
+    --ro-mount)      SB_RO_MOUNT+=("$2"); shift 2 ;;
+    --ro-mount-try)  SB_RO_MOUNT_TRY+=("$2"); shift 2 ;;
+    --sync)          exec vopono sync mullvad ;;
+    --no-vpn)        SB_VPN_PROVIDER=""; shift ;;
+    --no-net)        SB_VPN_PROVIDER=""; SB_NET=0; shift ;;
+    --headless)      SB_GUI=0; shift ;;
+    -h|--help)       usage; exit 0 ;;
+    --)              shift; SB_CMD=("$@"); break ;;
     *) echo "unknown arg: $1" >&2; usage; exit 1 ;;
   esac
 done

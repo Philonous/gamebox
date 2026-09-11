@@ -5,8 +5,9 @@ command name, but it runs inside bubblewrap with the host filesystem hidden
 except for the directories you name — and, if you ask for it, with all egress
 forced through a Mullvad-only network namespace.
 
-- **Filesystem:** the host is hidden or read-only; only the dirs you `keep` are
-  writable and persistent. `$HOME` and `/tmp` are a fresh tmpfs each run.
+- **Filesystem:** the host is hidden or read-only; only the dirs you `mount` are
+  writable and persistent, and you choose where in the sandbox each one lands.
+  `$HOME` and `/tmp` are a fresh tmpfs each run.
 - **Processes:** isolated PID/IPC/user/cgroup namespaces — the app can't see or
   signal anything outside the sandbox. All capabilities dropped.
 - **Network (optional):** `vpn = { … }` routes everything through Mullvad
@@ -33,7 +34,7 @@ setup](#one-time-vpn-setup).
       packages.x86_64-linux.firefox = gamebox.lib.mkSandboxedApp {
         inherit pkgs;
         package = pkgs.firefox;
-        keep = [ "$HOME/Downloads" "$HOME/.mozilla" ];
+        mount = [ "$HOME/Downloads" "$HOME/.mozilla" ];
       };
     };
 }
@@ -49,7 +50,7 @@ There's also an overlay, if you'd rather work from `pkgs`:
 ```nix
 nixpkgs.overlays = [ gamebox.overlays.default ];
 environment.systemPackages = [
-  (pkgs.mkSandboxedApp { package = pkgs.firefox; keep = [ "$HOME/Downloads" ]; })
+  (pkgs.mkSandboxedApp { package = pkgs.firefox; mount = [ "$HOME/Downloads" ]; })
 ];
 ```
 
@@ -62,22 +63,48 @@ environment.systemPackages = [
 | `name` | package's main program | Name of the wrapper binary. |
 | `command` | `[ (getExe package) ]` | argv prefix, if you need more than the main program. |
 | `runtimeInputs` | `[ ]` | Extra packages on `PATH` *inside* the sandbox. |
-| `keep` | `[ ]` | Host dirs exposed **read-write and persistent**. Created if missing. |
-| `readOnly` | `[ ]` | Host paths exposed read-only. |
+| `mount` | `[ ]` | Host dirs exposed **read-write and persistent**. Created if missing. |
+| `roMount` | `[ ]` | Host paths exposed read-only. The source must exist. |
 | `env` | `{ }` | Environment set inside the sandbox. |
 | `passEnv` | `[ "LANG" "LC_ALL" "TERM" ]` | Host vars forwarded when set. |
 | `gui` | `true` | X11/Wayland access (implies `audio` and `gpu`). |
 | `audio` / `gpu` | `gui` | PipeWire / `/dev/dri` access. |
 | `net` | `true` | Whether the sandbox has a network at all. |
 | `vpn` | `null` | `{ provider = "mullvad"; server = "se"; }` to force egress through a VPN netns. |
-| `runtimeOverrides` | `true` | Accept `--mount`/`--server`/`--exec` at run time (see below). |
+| `runtimeOverrides` | `true` | Accept `--mount`/`--server`/`--run` at run time (see below). |
 | `home` | `"/home/user"` | Home directory inside the sandbox. |
 | `extraBwrapArgs` | `[ ]` | Raw extra `bwrap` arguments, e.g. `[ "--seccomp" … ]`. |
 
-`keep` and `readOnly` entries are expanded by the wrapper's shell **at run time**,
-so `"$HOME/Downloads"` resolves per user rather than being baked into the store.
-Paths under `$HOME` appear at the same relative path inside the sandbox
-(`$HOME/.mozilla` → `/home/user/.mozilla`); anything else keeps its absolute path.
+### Mounts
+
+An entry in `mount` or `roMount` is either a path — the same place on both sides
+— or `{ src; dest ? src; try ? false; }` to put a host directory somewhere else
+inside the sandbox:
+
+```nix
+mount = [
+  "$HOME/Downloads"
+  { src = "$HOME/.mozilla-vpn"; dest = "$HOME/.mozilla"; }
+];
+```
+
+Entries are expanded by a shell **at run time**, so `"$HOME/Downloads"` resolves
+per user rather than being baked into the store — but the two halves are
+expanded against different home directories:
+
+- **`src` is a host path.** `$HOME` and `~` mean *your* home.
+- **`dest` is a path inside the sandbox.** `$HOME` and `~` mean the sandbox
+  `home` (`/home/user` by default), so the entry above gives the VPN wrapper its
+  own profile directory on the host while Firefox still finds it at `~/.mozilla`.
+
+So a bare string means "the same place in both worlds": `"$HOME/.mozilla"` is
+`/home/you/.mozilla` bound at `/home/user/.mozilla`. Paths outside `$HOME` keep
+their absolute path. A path may not contain a `:` — that separates `src` from
+`dest`.
+
+`mount` sources are created on the host if they don't exist. A missing `roMount`
+source is an error, unless the entry sets `try = true`, which skips the bind
+instead — useful for optional system paths.
 
 ### Runtime overrides
 
@@ -90,7 +117,7 @@ unrecognised argument goes to the app untouched:
 nix run '.#firefox-vpn' -- --server gb                     # different Mullvad exit
 nix run '.#firefox-vpn' -- --mount ~/tmp:~/tmp             # extra read-write dir
 nix run '.#firefox' -- --ro-mount ~/Pictures https://…     # …and normal app args
-nix run '.#firefox-vpn' -- --exec bash                      # a shell in the sandbox
+nix run '.#firefox-vpn' -- --run bash                       # a shell in the sandbox
 nix run '.#firefox' -- --sandbox-help                      # list these
 ```
 
@@ -102,32 +129,32 @@ program. Installed wrappers just take `firefox --mount …`.)
 | `--mount SRC[:DEST]` | Bind `SRC` read-write. Repeatable. Created if missing. |
 | `--ro-mount SRC[:DEST]` | The same, read-only. Repeatable. |
 | `--server PREFIX` | Override the VPN exit location. Only on wrappers with a `vpn`. |
-| `--exec CMD [args...]` | Run `CMD` instead of the app, in the same sandbox. |
+| `--run CMD [args...]` | Run `CMD` instead of the app, in the same sandbox. |
 | `--vpn-sync` | Run vopono's one-time interactive setup. VPN wrappers only. |
 | `--vpn-servers [args]` | List the locations `--server` accepts. VPN wrappers only. |
 | `--sandbox-help` | List the above (the app keeps its own `--help`). |
 | `--` | Stop parsing; pass everything else to the app. |
 
-`DEST` defaults to the same mapping `keep` uses — under the sandbox home for
-sources under `$HOME`, the same absolute path otherwise — and may be written
-`~/x` to mean the sandbox home explicitly. Note that your shell expands a
-leading `~` but not one after the colon, so `--mount ~/tmp:~/tmp` gives you
-`/home/you/tmp` at `/home/user/tmp`.
+`SRC` and `DEST` follow the same two-scope rule as the `mount` option above, and
+`DEST` defaults the same way. Note that your shell expands a leading `~` but not
+one after the colon, so `--mount ~/tmp:~/tmp` gives you `/home/you/tmp` at
+`/home/user/tmp`; quote the second half (`'$HOME/tmp'`) if you would rather be
+explicit about which home you mean.
 
-`--exec` runs a command in place of the app with the same binds, environment and
+`--run` runs a command in place of the app with the same binds, environment and
 VPN namespace, which is the quick way to see what the app is really looking at:
 
 ```sh
-nix run '.#firefox' -- --exec ls -la /home/user
-nix run '.#firefox-vpn' -- --exec cat /etc/resolv.conf
+nix run '.#firefox' -- --run ls -la /home/user
+nix run '.#firefox-vpn' -- --run cat /etc/resolv.conf
 ```
 
-`bash` and coreutils are added to the sandbox `PATH` for `--exec` only, so a
+`bash` and coreutils are added to the sandbox `PATH` for `--run` only, so a
 debug shell has the basics even when the app's own closure is tiny — for
 anything else (`curl`, `strace`, …) add it to `runtimeInputs`, or call it by
-store path. Everything after `--exec` goes to that command, not to the wrapper.
+store path. Everything after `--run` goes to that command, not to the wrapper.
 
-An interactive `--exec bash` reports `no job control in this shell`: the sandbox
+An interactive `--run bash` reports `no job control in this shell`: the sandbox
 runs with `--new-session`, which is what stops a process inside from injecting
 keystrokes into your real terminal. The shell works; only `fg`/`bg`/`^Z` don't.
 
@@ -194,18 +221,17 @@ For one-offs, where building a wrapper isn't worth it:
 
 ```sh
 nix run . -- --sync                               # one-time vopono setup
-nix run . -- -s se -k ~/Downloads -- some-app     # Mullvad, Sweden exit
-nix run . -- --no-vpn -k ~/Projects/thing -- some-app
+nix run . -- -s se -m ~/Downloads -- some-app     # Mullvad, Sweden exit
+nix run . -- --no-vpn -m ~/Projects/thing -- some-app
 nix run . -- --no-net --headless                  # isolated offline shell
 ```
 
 | Flag | Meaning |
 |------|---------|
 | `-s, --server PREFIX` | Mullvad location (`se`, `gb`, `us`, …). Random if unset. |
-| `-k, --keep DIR` | Expose a host dir read-write + persistent. Repeatable. |
-| `-r, --ro PATH` | Expose a host path read-only. Repeatable. |
-| `-m, --mount SRC[:DEST]` | Bind read-write at an explicit target. Repeatable. |
-| `--ro-mount SRC[:DEST]` | The same, read-only. Repeatable. |
+| `-m, --mount SRC[:DEST]` | Expose a host path read-write + persistent, created if missing. Repeatable. |
+| `--ro-mount SRC[:DEST]` | The same, read-only. The source must exist. Repeatable. |
+| `--ro-mount-try SRC[:DEST]` | The same, but skipped if the source doesn't exist. |
 | `--no-vpn` | Use the host network directly. |
 | `--no-net` | No network at all. |
 | `--headless` | Drop X11/Wayland/PipeWire/GPU for maximum isolation. |
@@ -245,5 +271,5 @@ The CLI has no build-time knowledge of the app, so `PATH` inside is
 |------|------|
 | `lib/default.nix` | `mkSandboxedApp` — builds the wrapper derivation. |
 | `lib/sandbox-engine.sh` | Shared runtime: turns the `SB_*` config into a `bwrap`/`vopono` invocation. |
-| `lib/wrapper-args.sh` | The `--mount`/`--server`/`--exec` parser compiled into each wrapper. |
+| `lib/wrapper-args.sh` | The `--mount`/`--server`/`--run` parser compiled into each wrapper. |
 | `vpn-sandbox.sh` | Argument parsing for the ad-hoc CLI; the engine is appended at build time. |

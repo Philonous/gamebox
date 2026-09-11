@@ -16,14 +16,15 @@ $SB_NAME is sandboxed with bubblewrap$([[ -n "$SB_VPN_PROVIDER" ]] && echo ", in
 These arguments are handled by the sandbox when they come first; everything else
 goes to the app.
 
-  --mount SRC[:DEST]     Bind SRC into the sandbox read-write. DEST defaults to
-                         the same path under the sandbox home for paths under
-                         \$HOME, else the same absolute path. DEST may start
-                         with ~/ to mean the sandbox home ($SB_HOME).
-  --ro-mount SRC[:DEST]  The same, read-only.$(
+  --mount SRC[:DEST]     Bind SRC into the sandbox read-write. SRC is a host
+                         path; DEST is a path inside the sandbox, where ~/ and
+                         \$HOME/ mean the sandbox home ($SB_HOME). DEST defaults
+                         to the same path under the sandbox home for sources
+                         under your \$HOME, else the same absolute path.
+  --ro-mount SRC[:DEST]  The same, read-only. The source must exist.$(
   [[ -n "$SB_VPN_PROVIDER" ]] && printf '\n%s' \
     "  --server PREFIX        Override the VPN exit location (se, gb, us, ...).")
-  --exec CMD [args...]   Run CMD instead of the app, in the same sandbox.$(
+  --run CMD [args...]    Run CMD instead of the app, in the same sandbox.$(
   [[ -n "$SB_VPN_PROVIDER" ]] && printf '\n%s' \
     "  --vpn-sync             Run vopono's one-time interactive $SB_VPN_PROVIDER setup.
   --vpn-servers [args]   List the locations --server accepts (vopono servers).")
@@ -58,9 +59,9 @@ if [[ "$SB_ALLOW_FLAGS" -eq 1 ]]; then
         [[ -n "$SB_VPN_PROVIDER" ]] || sb_die "--vpn-sync: this wrapper has no VPN"
         # One-time interactive setup: server list, keys, account number.
         exec vopono sync "$SB_VPN_PROVIDER" ;;
-      --exec)
+      --run)
         shift
-        [[ $# -gt 0 ]] || sb_die "--exec needs a command"
+        [[ $# -gt 0 ]] || sb_die "--run needs a command"
         # Give the debug command a shell and coreutils to work with.
         SB_CMD=( "$@" )
         SB_PATH="$SB_PATH:$SB_DEBUG_PATH"
@@ -76,5 +77,5 @@ if [[ "$SB_ALLOW_FLAGS" -eq 1 ]]; then
   done
 fi
 
-# No --exec: run the app itself, with whatever is left over as its arguments.
+# No --run: run the app itself, with whatever is left over as its arguments.
 [[ ${#SB_CMD[@]} -eq 0 ]] && SB_CMD=( "${SB_ARGV[@]}" "$@" )

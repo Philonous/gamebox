@@ -14,7 +14,7 @@
     in
     {
       # --- the library -------------------------------------------------------
-      # gamebox.lib.mkSandboxedApp { pkgs; package; keep; ... } -> wrapped binary
+      # gamebox.lib.mkSandboxedApp { pkgs; package; mount; ... } -> wrapped binary
       lib = import ./lib { lib = nixpkgs.lib; };
 
       # Same thing as an overlay, so `pkgs.mkSandboxedApp { package = ...; }`
@@ -32,22 +32,24 @@
         firefox = self.lib.mkSandboxedApp {
           inherit pkgs;
           package = pkgs.firefox;
-          keep = [
+          mount = [
             "$HOME/Downloads"
             "$HOME/.mozilla"
           ];
         };
 
-        # The same Firefox, with all egress forced through Mullvad
-        # and a killswitch: no network at all if the tunnel drops.
+        # The same Firefox, with all egress forced through Mullvad and a
+        # killswitch: no network at all if the tunnel drops. It gets its own
+        # profile directory on the host, mounted where Firefox looks for one,
+        # so the two wrappers never share a session.
         # `firefox-vpn --vpn-sync` once first; `--vpn-servers` lists locations.
         firefox-vpn = self.lib.mkSandboxedApp {
           inherit pkgs;
           name = "firefox-vpn";
           package = pkgs.firefox;
-          keep = [
+          mount = [
             "$HOME/Downloads"
-            "$HOME/.mozilla-vpn"
+            { src = "$HOME/.mozilla-vpn"; dest = "$HOME/.mozilla"; }
           ];
           vpn = {
             provider = "mullvad";
@@ -56,7 +58,7 @@
         };
 
         # --- the ad-hoc CLI ----------------------------------------------------
-        # `vpn-sandbox -k ~/Downloads -- some-app` for one-offs; the library is
+        # `vpn-sandbox -m ~/Downloads -- some-app` for one-offs; the library is
         # the better answer for anything you run more than once.
         vpn-sandbox = pkgs.writeShellApplication {
           name = "vpn-sandbox";
