@@ -73,6 +73,26 @@
           text = builtins.readFile ./vpn-sandbox.sh + builtins.readFile ./lib/sandbox-engine.sh;
           meta.mainProgram = "vpn-sandbox";
         };
+
+        # --- finding out what an app needs -----------------------------------
+        # `gamebox-trace -- some-app`, use the app, and it prints the mount /
+        # roMount list the app's own filesystem activity implies. Traces on the
+        # HOST, unsandboxed: a sandboxed run only shows failures, and an app
+        # that silently falls back to a fresh profile never reports one.
+        gamebox-trace = pkgs.writeShellApplication {
+          name = "gamebox-trace";
+          runtimeInputs = with pkgs; [
+            strace
+            python3
+            coreutils
+          ];
+          # The analyser is referenced by store path rather than built with
+          # writers.writePython3Bin, which would run flake8 over it and add a
+          # lint gate nothing else here has.
+          text = "REPORT=${./lib/trace-report.py}\n"
+            + builtins.readFile ./gamebox-trace.sh;
+          meta.mainProgram = "gamebox-trace";
+        };
       });
 
       apps = forAll (pkgs: {
@@ -88,6 +108,10 @@
         firefox-vpn = {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${pkgs.system}.firefox-vpn;
+        };
+        gamebox-trace = {
+          type = "app";
+          program = nixpkgs.lib.getExe self.packages.${pkgs.system}.gamebox-trace;
         };
       });
 

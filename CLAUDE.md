@@ -7,3 +7,4 @@
 * `vopono sync` is interactive-only — there is no flag for the account number, so wrappers must not run it automatically.
 * Generated shell assignments must be explicitly quoted: `lib.escapeShellArg` leaves bare words bare, and shellcheck fails the build (SC1010) when the value is a keyword — Mullvad has `fi`, `do` and `in` regions.
 * To keep a literal `$HOME` in generated shell, write `"\$HOME"`, not `'$HOME'` — shellcheck fails the build on the single-quoted form (SC2016). Same in hand-written engine code: `case` patterns need it in a variable (`home_var="\$HOME"`), like the existing `tilde`.
+* Don't decide "this path is just the store" by resolving symlinks: on NixOS `/etc/fonts`, `/etc/ssl` and friends resolve into `/nix/store` but are real mount candidates. Deny the profile farms (`~/.nix-profile`, `/etc/profiles/per-user`) by literal prefix instead.

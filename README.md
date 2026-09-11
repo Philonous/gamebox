@@ -171,6 +171,68 @@ URL handler gets its argv from other programs, and `--mount /:/host` would be a
 way out of the sandbox. Build those with `runtimeOverrides = false`, which
 compiles the whole parser out; the wrapper then passes every argument to the app.
 
+## Finding out what an app needs
+
+Writing the `mount` list for a new app is otherwise guesswork. `gamebox-trace`
+runs it under `strace` and reports the paths it actually touched, rolled up to
+directories and split into read-write and read-only:
+
+```sh
+nix run '.#gamebox-trace' -- -- firefox
+```
+
+Use the app while it runs — click through the features you care about, since the
+trace only sees what it actually does — then quit it. Ctrl-C works too; the
+report is printed either way.
+
+```
+$HOME/.config/mozilla  3962 hits  3962 files  rw
+$HOME/.cache/mozilla    410 hits   410 files  rw
+/etc/localtime            1 hit      1 file   ro
+
+probed but absent on host (it would look here too):
+  $HOME/.mozilla  (86 paths)
+
+  mount = [
+    "$HOME/.config/mozilla"
+    "$HOME/.cache/mozilla"
+  ];
+  roMount = [
+    "/etc/localtime"
+  ];
+```
+
+The snippet at the bottom goes straight into `mkSandboxedApp`, `$HOME` and all.
+
+Note what the report above actually says: this Firefox wanted
+`$HOME/.config/mozilla`, not the `$HOME/.mozilla` everyone assumes. That is the
+whole reason to trace on the **host** rather than inside the sandbox. A
+sandboxed run only shows you failures, and an app denied its profile usually
+doesn't fail — Firefox quietly creates a fresh one in the tmpfs and reports
+nothing. Traced where it is happy, it tells you which of several conventional
+locations it really uses, and the "probed but absent" list tells you where else
+it would have looked.
+
+The store, the kernel filesystems, the Nix profile symlink farms, `/tmp` and the
+paths the base sandbox already binds are all filtered out. What is left is
+either a candidate or worth a second look.
+
+| Flag | What |
+|------|------|
+| `-t, --threshold N` | Roll a directory up into one entry once its subtree has N accesses (default 10). Raise it for deeper, narrower paths; lower it for shallower, broader ones. |
+| `-o, --out FILE` | Keep the raw trace. A long session is expensive to produce. |
+| `-r, --raw FILE` | Re-analyse a kept trace at a different `--threshold` without running anything. |
+
+Two caveats. Mozilla apps need `MOZ_DISABLE_CONTENT_SANDBOX=1` for the trace run
+or their content processes fight `ptrace` and go unrecorded — the tool says so
+when it recognises one. And `gamebox-trace` runs the app **unsandboxed**, which
+is the point, but means it is not the thing to point at software you don't
+trust yet.
+
+Before tracing anything, it's worth checking whether someone has already done
+the work: `flatpak info --show-permissions org.mozilla.firefox` and firejail's
+`/etc/firejail/<app>.profile` are both curated filesystem lists.
+
 ## The bundled examples
 
 ```nix
@@ -273,3 +335,5 @@ The CLI has no build-time knowledge of the app, so `PATH` inside is
 | `lib/sandbox-engine.sh` | Shared runtime: turns the `SB_*` config into a `bwrap`/`vopono` invocation. |
 | `lib/wrapper-args.sh` | The `--mount`/`--server`/`--run` parser compiled into each wrapper. |
 | `vpn-sandbox.sh` | Argument parsing for the ad-hoc CLI; the engine is appended at build time. |
+| `gamebox-trace.sh` | The `strace` driver for `gamebox-trace`. |
+| `lib/trace-report.py` | Turns a trace into a candidate `mount`/`roMount` list. |
