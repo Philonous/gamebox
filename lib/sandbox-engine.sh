@@ -61,6 +61,24 @@ sandbox_dest() {
   esac
 }
 
+# --- a minimal passwd/group --------------------------------------------------
+# getpwuid() has to resolve or apps abort outright ("uid not found: 1000").
+# Binding the host's /etc/passwd would hand the sandbox every account name on
+# the machine, so generate a one-user file instead. It has to be a real file on
+# the host rather than bwrap's --file FD: with a VPN the whole invocation runs
+# under vopono's sudo, which closes inherited descriptors.
+sb_uid="$(id -u)"
+sb_gid="$(id -g)"
+sb_etc="${XDG_RUNTIME_DIR:-/tmp}/gamebox-etc-$sb_uid"
+mkdir -p "$sb_etc"
+chmod 700 "$sb_etc"
+# The uid is the real one: bwrap maps it through unchanged, so a made-up number
+# here would not match the uid the app actually runs as. /bin/sh is a
+# conventional placeholder -- nothing binds it into the sandbox.
+printf 'user:x:%s:%s:user:%s:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n' \
+  "$sb_uid" "$sb_gid" "$SB_HOME" > "$sb_etc/passwd"
+printf 'user:x:%s:\nnogroup:x:65534:\n' "$sb_gid" > "$sb_etc/group"
+
 # --- base bubblewrap sandbox -------------------------------------------------
 # --unshare-all drops us into fresh namespaces. With a VPN, --share-net RE-JOINS
 # the netns vopono set up, so the tunnel stays reachable but nothing else does.
@@ -86,6 +104,16 @@ bwrap_args=(
   --ro-bind-try /etc/fonts /etc/fonts
   --ro-bind-try /etc/static/fonts /etc/static/fonts
   --ro-bind-try /etc/machine-id /etc/machine-id
+  # The synthesised account database from above, not the host's.
+  --ro-bind "$sb_etc/passwd" /etc/passwd
+  --ro-bind "$sb_etc/group" /etc/group
+  # Timezones and name resolution. Every program wants these, they are the same
+  # on every machine, and they say nothing about who you are.
+  --ro-bind-try /etc/localtime /etc/localtime
+  --ro-bind-try /etc/zoneinfo /etc/zoneinfo
+  --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf
+  --ro-bind-try /etc/hosts /etc/hosts
+  --ro-bind-try /etc/os-release /etc/os-release
   --chdir "$SB_HOME"
 )
 
@@ -130,7 +158,17 @@ if [[ "$SB_GUI" -eq 1 ]]; then
   bwrap_args+=( --tmpfs /dev/shm )
 fi
 
-[[ "$SB_GPU" -eq 1 ]] && bwrap_args+=( --dev-bind-try /dev/dri /dev/dri )
+if [[ "$SB_GPU" -eq 1 ]]; then
+  # The device node on its own gets you llvmpipe: the driver userspace has to
+  # come with it -- libGL, the Vulkan ICDs, VA-API. The -32 tree is what 32-bit
+  # titles and Proton's 32-bit half load. Both are store symlinks, so their
+  # targets resolve through the /nix/store bind that is already there.
+  bwrap_args+=(
+    --dev-bind-try /dev/dri /dev/dri
+    --ro-bind-try /run/opengl-driver /run/opengl-driver
+    --ro-bind-try /run/opengl-driver-32 /run/opengl-driver-32
+  )
+fi
 
 if [[ "$SB_AUDIO" -eq 1 ]]; then
   # PipeWire plus the PulseAudio compatibility socket.

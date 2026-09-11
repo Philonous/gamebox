@@ -106,6 +106,21 @@ their absolute path. A path may not contain a `:` — that separates `src` from
 source is an error, unless the entry sets `try = true`, which skips the bind
 instead — useful for optional system paths.
 
+You don't have to list the basics. Every sandbox already gets the store,
+`/etc/ssl` and `/etc/fonts`, `/etc/machine-id`, `/etc/resolv.conf`, and — so
+that timezones and name resolution work at all — `/etc/localtime`,
+`/etc/zoneinfo`, `/etc/nsswitch.conf`, `/etc/hosts` and `/etc/os-release`, all
+read-only. With `gpu = true` it also gets `/run/opengl-driver` and
+`/run/opengl-driver-32`: `/dev/dri` on its own gets you llvmpipe, since libGL,
+the Vulkan ICDs and VA-API all live there, and the `-32` tree is what 32-bit
+titles and Proton's 32-bit half load.
+
+`/etc/passwd` and `/etc/group` are provided too, but **synthesised, not yours**:
+a two-line file describing the sandbox user and `nobody`. Apps abort outright if
+`getpwuid()` can't resolve their own uid (`uid not found: 1000`), so they have to
+exist — but binding the host's would hand the sandbox every account name on the
+machine. Inside, `id` reports `uid=1000(user) gid=100(user)` and nothing else.
+
 ### Runtime overrides
 
 A wrapper is a fixed sandbox, but you don't have to rebuild it to poke a hole in
@@ -178,7 +193,7 @@ runs it under `strace` and reports the paths it actually touched, rolled up to
 directories and split into read-write and read-only:
 
 ```sh
-nix run '.#gamebox-trace' -- -- firefox
+nix shell '.#gamebox-trace' 'nixpkgs#firefox' -c gamebox-trace -- firefox
 ```
 
 Use the app while it runs — click through the features you care about, since the
@@ -188,7 +203,10 @@ report is printed either way.
 ```
 $HOME/.config/mozilla  3962 hits  3962 files  rw
 $HOME/.cache/mozilla    410 hits   410 files  rw
-/etc/localtime            1 hit      1 file   ro
+$HOME/.cache/dconf        2 hits      2 files  rw
+
+SENSITIVE — touched, but do not bind unless you mean to:
+  $HOME/.gnupg  (1 hit, read)
 
 probed but absent on host (it would look here too):
   $HOME/.mozilla  (86 paths)
@@ -196,10 +214,14 @@ probed but absent on host (it would look here too):
   mount = [
     "$HOME/.config/mozilla"
     "$HOME/.cache/mozilla"
+    "$HOME/.cache/dconf"
   ];
-  roMount = [
-    "/etc/localtime"
-  ];
+
+system basics, touched by every program, left out of the snippet:
+  /etc/gai.conf  /etc/host.conf
+
+already bound by the base sandbox, left out of the snippet:
+  /etc/fonts  /etc/localtime  /etc/resolv.conf
 ```
 
 The snippet at the bottom goes straight into `mkSandboxedApp`, `$HOME` and all.
@@ -213,21 +235,58 @@ nothing. Traced where it is happy, it tells you which of several conventional
 locations it really uses, and the "probed but absent" list tells you where else
 it would have looked.
 
-The store, the kernel filesystems, the Nix profile symlink farms, `/tmp` and the
-paths the base sandbox already binds are all filtered out. What is left is
-either a candidate or worth a second look.
+Only the top table feeds the snippet. Everything else is held back deliberately:
+
+- **SENSITIVE** — `/etc/shadow`, `/etc/sudoers`, `~/.ssh`, `~/.gnupg`, `~/.aws`
+  and friends. Never suggested as a mount, but never hidden either: that an app
+  went looking for your SSH keys is the most useful thing a trace can tell you.
+- **system basics** — `/etc/passwd`, `/etc/group`, `/etc/gai.conf` and the rest
+  of what glibc reads on the way up. Every program touches them, so they are
+  never a finding about *this* app.
+- **`$XDG_RUNTIME_DIR`** — a fresh tmpfs per run, with only the display and
+  audio sockets bound into it, so nothing here can be bound meaningfully. Still
+  worth seeing: an app reaching for `bus` wants the D-Bus session bus, which the
+  sandbox does not provide.
+- **already bound by the base sandbox** — reported so you can confirm the app
+  needs them, but there is nothing to paste.
+
+Filtered out entirely: the store, the kernel filesystems, the symlink farms
+(Nix profiles, Flatpak exports), `/tmp`, the dynamic linker's configuration,
+shell startup files — anything that does not exist on the host, because you
+cannot bind what is not there — and anything nothing ever *opened*. A path
+reached only by a `stat` is a program asking whether a location exists, not
+using it; that one rule is what keeps the directory you launched from, a linker
+probing `/usr/lib`, and sockets like `/run/udev/control` out of the list.
+
+Two paths look like findings and usually aren't. `~/.pki/nssdb` is the shared
+NSS certificate database; it reads as written because NSS locks those SQLite
+files even to read them, and unless you actually use client certificates the app
+is fine with the empty one it creates in the tmpfs — ordinary TLS works off
+`/etc/ssl`, already bound. And `$XDG_RUNTIME_DIR/dconf` is not your settings,
+just a change-notification file the dconf service bumps over D-Bus; the settings
+are `~/.config/dconf/user`, and with no bus in the sandbox dconf reads that
+directly.
 
 | Flag | What |
 |------|------|
 | `-t, --threshold N` | Roll a directory up into one entry once its subtree has N accesses (default 10). Raise it for deeper, narrower paths; lower it for shallower, broader ones. |
 | `-o, --out FILE` | Keep the raw trace. A long session is expensive to produce. |
 | `-r, --raw FILE` | Re-analyse a kept trace at a different `--threshold` without running anything. |
+| `-x, --exclude GLOB` | Drop paths matching a glob, for noise the defaults can't know about (`-x '/data/*'`). Repeatable. |
 
-Two caveats. Mozilla apps need `MOZ_DISABLE_CONTENT_SANDBOX=1` for the trace run
-or their content processes fight `ptrace` and go unrecorded — the tool says so
-when it recognises one. And `gamebox-trace` runs the app **unsandboxed**, which
-is the point, but means it is not the thing to point at software you don't
-trust yet.
+Three caveats. Mozilla apps need `MOZ_DISABLE_CONTENT_SANDBOX=1` for the trace
+run or their content processes fight `ptrace` and go unrecorded — the tool says
+so when it recognises one. `gamebox-trace` runs the app **unsandboxed**, which
+is the point, but means it is not the thing to point at software you don't trust
+yet.
+
+And **don't trace an FHS-wrapped launcher** — `steam-run` and anything else
+built with `buildFHSEnv` spend their startup constructing a filesystem for
+themselves: `mkdir /usr/lib`, a generated `/etc/ld.so.conf`, every top-level
+host directory bind-mounted into a private namespace. Those are real writes, so
+they land in the trace looking like the app's needs. Most of it drops out on its
+own (none of it exists once the launcher exits), but the fix is to trace the
+inner binary, or `-x` what is left.
 
 Before tracing anything, it's worth checking whether someone has already done
 the work: `flatpak info --show-permissions org.mozilla.firefox` and firejail's

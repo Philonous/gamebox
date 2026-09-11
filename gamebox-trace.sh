@@ -25,6 +25,8 @@ Options:
   -r, --raw FILE     Analyse an existing log instead of running anything. A long
                      session is expensive to trace, so keep the log with --out
                      and re-read it at a different --threshold.
+  -x, --exclude GLOB Drop paths matching GLOB, for noise the defaults cannot
+                     know about (-x '/data/*'). Repeatable.
   -h, --help         Show this help.
 
 The report goes to stderr and the app keeps its own stdout and exit status, so
@@ -38,6 +40,7 @@ EOF
 THRESHOLD=10
 OUT=""
 RAW=""
+EXCLUDE=()
 CMD=()
 
 while [[ $# -gt 0 ]]; do
@@ -45,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     -t|--threshold) THRESHOLD="$2"; shift 2 ;;
     -o|--out)       OUT="$2"; shift 2 ;;
     -r|--raw)       RAW="$2"; shift 2 ;;
+    -x|--exclude)   EXCLUDE+=(--exclude "$2"); shift 2 ;;
     -h|--help)      usage; exit 0 ;;
     --)             shift; CMD=("$@"); break ;;
     *) echo "unknown arg: $1" >&2; usage; exit 1 ;;
@@ -56,7 +60,7 @@ done
 if [[ -n "$RAW" ]]; then
   [[ -r "$RAW" ]] || { echo "gamebox-trace: cannot read trace log: $RAW" >&2; exit 1; }
   [[ ${#CMD[@]} -eq 0 ]] || { echo "gamebox-trace: --raw analyses an existing log, so it takes no command" >&2; exit 1; }
-  exec python3 "$REPORT" --log "$RAW" --threshold "$THRESHOLD"
+  exec python3 "$REPORT" --log "$RAW" --threshold "$THRESHOLD" ${EXCLUDE[@]+"${EXCLUDE[@]}"}
 fi
 
 [[ ${#CMD[@]} -gt 0 ]] || { echo "gamebox-trace: no command (did you forget --?)" >&2; usage; exit 1; }
@@ -92,7 +96,7 @@ strace -f -qq -y -s 4096 -e trace=%file -o "$LOG" -- "${CMD[@]}" || rc=$?
 
 trap - INT
 
-python3 "$REPORT" --log "$LOG" --threshold "$THRESHOLD" >&2
+python3 "$REPORT" --log "$LOG" --threshold "$THRESHOLD" ${EXCLUDE[@]+"${EXCLUDE[@]}"} >&2
 
 if [[ -n "$OUT" ]]; then
   echo "gamebox-trace: raw trace kept at $OUT" >&2
