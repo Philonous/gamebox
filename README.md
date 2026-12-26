@@ -139,7 +139,10 @@ You don't have to list the rest either. Every sandbox already gets the store,
 `/etc/ssl` and `/etc/fonts`, `/etc/machine-id`, `/etc/resolv.conf`, and — so
 that timezones and name resolution work at all — `/etc/localtime`,
 `/etc/zoneinfo`, `/etc/nsswitch.conf`, `/etc/hosts` and `/etc/os-release`, all
-read-only. With `gpu = true` it also gets `/run/opengl-driver` and
+read-only. So are `/sys/block`, `/sys/bus`, `/sys/class`, `/sys/dev` and
+`/sys/devices` — the same five subtrees flatpak exposes, which is how the Vulkan
+loader, libdrm, udev and SDL's gamepad code find hardware at all; the rest of
+`/sys` (`kernel`, `module`, `firmware`, `fs`) stays hidden. With `gpu = true` it also gets `/run/opengl-driver` and
 `/run/opengl-driver-32`: `/dev/dri` on its own gets you llvmpipe, since libGL,
 the Vulkan ICDs and VA-API all live there, and the `-32` tree is what 32-bit
 titles and Proton's 32-bit half load.

@@ -121,6 +121,16 @@ bwrap_args=(
   --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf
   --ro-bind-try /etc/hosts /etc/hosts
   --ro-bind-try /etc/os-release /etc/os-release
+  # Hardware topology. Anything that enumerates devices reads it: the Vulkan
+  # loader, libdrm, udev, SDL's gamepad code -- and pressure-vessel (Proton,
+  # umu) binds /sys itself and dies outright without it. These are the five
+  # subtrees flatpak exposes; the rest of /sys (kernel, module, firmware, fs)
+  # stays hidden.
+  --ro-bind-try /sys/block /sys/block
+  --ro-bind-try /sys/bus /sys/bus
+  --ro-bind-try /sys/class /sys/class
+  --ro-bind-try /sys/dev /sys/dev
+  --ro-bind-try /sys/devices /sys/devices
   --chdir "$SB_HOME"
 )
 
