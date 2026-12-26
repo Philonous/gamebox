@@ -18,7 +18,8 @@
 #                   means                                 (default /home/user)
 #   SB_GUI          1/0 X11 + Wayland access              (default 1)
 #   SB_AUDIO        1/0 PipeWire/Pulse access             (default $SB_GUI)
-#   SB_GPU          1/0 /dev/dri access                   (default $SB_GUI)
+#   SB_GPU          1/0 GPU: /dev/dri, /dev/nvidia*, and
+#                   the driver userspace                 (default $SB_GUI)
 #   SB_NET          1/0 network at all                    (default 1)
 #   SB_FHS          1/0 ro-bind the host's /bin, /usr/bin,
 #                   /lib, /lib32, /lib64 where they exist  (default 1)
@@ -212,7 +213,26 @@ if [[ "$SB_GPU" -eq 1 ]]; then
     --dev-bind-try /dev/dri /dev/dri
     --ro-bind-try /run/opengl-driver /run/opengl-driver
     --ro-bind-try /run/opengl-driver-32 /run/opengl-driver-32
+    # EGL external platforms (nvidia's Wayland EGLStream backend registers
+    # itself here, outside /run/opengl-driver).
+    --ro-bind-try /etc/egl /etc/egl
+    --ro-bind-try /etc/static/egl /etc/static/egl
+    --ro-bind-try /etc/vulkan /etc/vulkan
+    --ro-bind-try /etc/OpenCL /etc/OpenCL
+    --ro-bind-try /etc/static/OpenCL /etc/static/OpenCL
   )
+  # The proprietary NVIDIA stack does NOT go through /dev/dri: libEGL_nvidia,
+  # libGLX_nvidia, CUDA and the Vulkan driver all open /dev/nvidiactl and
+  # /dev/nvidia<N> directly, and nvidia-uvm on top of that. Without them EGL
+  # fails to initialise at all -- Chromium/Electron log "Could not create a
+  # backing OpenGL context" and kill their GPU process, everything lands on
+  # llvmpipe, and the app and any game it launches crawl. The glob covers
+  # nvidiactl, nvidia-modeset, nvidia-uvm{,-tools} and the nvidia-caps
+  # directory; which of them exist depends on the driver and what has already
+  # been opened, so each is guarded rather than assumed.
+  for sb_gpu_dev in /dev/nvidia*; do
+    [[ -e "$sb_gpu_dev" ]] && bwrap_args+=( --dev-bind "$sb_gpu_dev" "$sb_gpu_dev" )
+  done
 fi
 
 if [[ "$SB_AUDIO" -eq 1 ]]; then

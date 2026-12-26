@@ -70,7 +70,7 @@ environment.systemPackages = [
 | `env` | `{ }` | Environment set inside the sandbox. |
 | `passEnv` | `[ "LANG" "LC_ALL" "TERM" ]` | Host vars forwarded when set. |
 | `gui` | `true` | X11/Wayland access (implies `audio` and `gpu`). |
-| `audio` / `gpu` | `gui` | PipeWire / `/dev/dri` access. |
+| `audio` / `gpu` | `gui` | PipeWire / GPU (`/dev/dri`, `/dev/nvidia*`, the driver userspace) access. |
 | `net` | `true` | Whether the sandbox has a network at all. |
 | `vpn` | `null` | `{ provider = "mullvad"; server = "se"; }` to force egress through a VPN netns. |
 | `runtimeOverrides` | `true` | Accept `--mount`/`--server`/`--run` at run time (see below). |
@@ -145,7 +145,14 @@ loader, libdrm, udev and SDL's gamepad code find hardware at all; the rest of
 `/sys` (`kernel`, `module`, `firmware`, `fs`) stays hidden. With `gpu = true` it also gets `/run/opengl-driver` and
 `/run/opengl-driver-32`: `/dev/dri` on its own gets you llvmpipe, since libGL,
 the Vulkan ICDs and VA-API all live there, and the `-32` tree is what 32-bit
-titles and Proton's 32-bit half load.
+titles and Proton's 32-bit half load. On NVIDIA the device nodes are **not**
+under `/dev/dri` at all, so `/dev/nvidiactl`, `/dev/nvidia<N>`,
+`/dev/nvidia-modeset`, `/dev/nvidia-uvm*` and `/dev/nvidia-caps` are bound too
+where they exist — without them EGL fails to initialise, Chromium/Electron
+launchers kill their GPU process, and everything falls back to software
+rendering. The EGL/Vulkan/OpenCL vendor configs that live outside
+`/run/opengl-driver` (`/etc/egl`, `/etc/vulkan`, `/etc/OpenCL`) come along as
+well.
 
 `/etc/passwd` and `/etc/group` are provided too, but **synthesised, not yours**:
 a two-line file describing the sandbox user and `nobody`. Apps abort outright if
