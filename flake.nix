@@ -63,13 +63,10 @@
         vpn-sandbox = pkgs.writeShellApplication {
           name = "vpn-sandbox";
           runtimeInputs = with pkgs; [
-            vopono
-            wireguard-tools
             bubblewrap
-            iproute2
             coreutils
             findutils
-          ];
+          ] ++ self.lib.vpnTools pkgs;
           text = builtins.readFile ./vpn-sandbox.sh + builtins.readFile ./lib/sandbox-engine.sh;
           meta.mainProgram = "vpn-sandbox";
         };
@@ -119,12 +116,9 @@
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
-            vopono
-            wireguard-tools
             bubblewrap
-            iproute2
             shellcheck
-          ];
+          ] ++ self.lib.vpnTools pkgs;
         };
       });
     };

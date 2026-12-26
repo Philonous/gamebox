@@ -58,6 +58,15 @@ let
 in
 
 rec {
+  # vopono and the host tools it shells out to. nixpkgs ships the bare binary
+  # with no wrapper, so everything has to come from PATH: `wg`, `ip`, `sysctl`,
+  # and a firewall for the killswitch -- it refuses to start with neither. It
+  # picks iptables when both are there; nft is for `firewall = "NfTables"` in
+  # the user's vopono config.
+  vpnTools = pkgs: with pkgs; [
+    vopono wireguard-tools iproute2 iptables nftables procps
+  ];
+
   /* Build a wrapped binary that runs `package` inside a bubblewrap sandbox:
      fresh PID/IPC/user/cgroup/mount namespaces, a tmpfs $HOME, the host
      filesystem hidden except for the store and the paths you list, and
@@ -214,7 +223,7 @@ rec {
     pkgs.writeShellApplication {
       name = wrapperName;
       runtimeInputs = with pkgs; [ bubblewrap coreutils findutils ]
-        ++ lib.optionals (vpn != null) [ vopono wireguard-tools iproute2 ];
+        ++ lib.optionals (vpn != null) (vpnTools pkgs);
       text = preamble
         + builtins.readFile ./wrapper-args.sh
         + builtins.readFile ./sandbox-engine.sh;
