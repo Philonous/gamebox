@@ -20,6 +20,10 @@
 #   SB_AUDIO        1/0 PipeWire/Pulse access             (default $SB_GUI)
 #   SB_GPU          1/0 /dev/dri access                   (default $SB_GUI)
 #   SB_NET          1/0 network at all                    (default 1)
+#   SB_FHS          1/0 ro-bind the host's /bin, /usr/bin,
+#                   /lib, /lib32, /lib64 where they exist  (default 1)
+#   SB_SH           host path bound at /bin/sh, empty = leave it out
+#   SB_ENV_EXE      host path bound at /usr/bin/env, empty = leave it out
 #   SB_VPN_PROVIDER vopono provider, empty = no VPN       (default empty)
 #   SB_VPN_SERVER   vopono server/location prefix
 #   SB_BWRAP        path to bwrap                          (default: on PATH)
@@ -38,6 +42,9 @@
 : "${SB_AUDIO:=$SB_GUI}"
 : "${SB_GPU:=$SB_GUI}"
 : "${SB_NET:=1}"
+: "${SB_FHS:=1}"
+: "${SB_SH:=}"
+: "${SB_ENV_EXE:=}"
 : "${SB_VPN_PROVIDER:=}"
 : "${SB_VPN_SERVER:=}"
 : "${SB_BWRAP:=$(command -v bwrap || echo bwrap)}"
@@ -73,8 +80,8 @@ sb_etc="${XDG_RUNTIME_DIR:-/tmp}/gamebox-etc-$sb_uid"
 mkdir -p "$sb_etc"
 chmod 700 "$sb_etc"
 # The uid is the real one: bwrap maps it through unchanged, so a made-up number
-# here would not match the uid the app actually runs as. /bin/sh is a
-# conventional placeholder -- nothing binds it into the sandbox.
+# here would not match the uid the app actually runs as. The shell field points
+# at /bin/sh, which SB_SH/SB_FHS below actually put there.
 printf 'user:x:%s:%s:user:%s:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n' \
   "$sb_uid" "$sb_gid" "$SB_HOME" > "$sb_etc/passwd"
 printf 'user:x:%s:\nnogroup:x:65534:\n' "$sb_gid" > "$sb_etc/group"
@@ -118,6 +125,34 @@ bwrap_args=(
 )
 
 [[ "$SB_NET" -eq 1 ]] && bwrap_args+=( --share-net )
+
+# --- /bin, /lib and friends --------------------------------------------------
+# Prebuilt binaries hardcode these: the ELF interpreter lives at
+# /lib64/ld-linux-x86-64.so.2, scripts start with #!/bin/bash, and neither goes
+# looking on PATH. On NixOS the whole lot is a few symlinks into the store (or
+# absent, unless programs.nix-ld is on); on another distro it is most of the
+# system -- read-only, but visible, so SB_FHS=0 if that matters more than
+# running foreign binaries.
+if [[ "$SB_FHS" -eq 1 ]]; then
+  for d in /bin /usr/bin /lib /lib32 /lib64; do
+    bwrap_args+=( --ro-bind-try "$d" "$d" )
+  done
+fi
+
+# The two the store can supply itself, so a `#!/bin/sh` or `#!/usr/bin/env`
+# shebang resolves even with no host /bin. bwrap creates the target file, but
+# ONLY in its own tmpfs root: binding one over a path inside a read-only bind
+# fails outright ("Can't create file at /bin/sh"), so where the FHS bind above
+# already covers the path, leave it alone -- it is the host's /bin/sh, which on
+# NixOS is this same bash anyway.
+sb_add_shim() {
+  local exe="$1" dest="$2"
+  [[ -n "$exe" ]] || return 0
+  [[ "$SB_FHS" -eq 1 && -e "$dest" ]] && return 0
+  bwrap_args+=( --ro-bind "$exe" "$dest" )
+}
+sb_add_shim "$SB_SH" /bin/sh
+sb_add_shim "$SB_ENV_EXE" /usr/bin/env
 
 for var in "${SB_PASS_ENV[@]}"; do
   [[ -n "${!var:-}" ]] && bwrap_args+=( --setenv "$var" "${!var}" )

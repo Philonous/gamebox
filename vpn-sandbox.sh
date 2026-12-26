@@ -34,6 +34,11 @@ Options:
       --no-vpn          Skip the VPN; use the host network directly.
       --no-net          No network at all.
       --headless        Drop X11/Wayland/PipeWire/GPU access (max isolation).
+      --no-fhs          Do not expose the host's /bin, /usr/bin, /lib, /lib32
+                        and /lib64 read-only. They are needed by prebuilt
+                        binaries (ELF interpreter, #!/bin/bash) and are a few
+                        store symlinks on NixOS, but most of the system
+                        elsewhere.
   -h, --help            Show this help.
 
 GUI apps (X11 or Wayland + PipeWire audio + /dev/dri) work by default. NOTE: X11
@@ -48,6 +53,7 @@ SB_VPN_PROVIDER=mullvad
 SB_VPN_SERVER="${VPN_SERVER:-}"
 SB_GUI=1
 SB_NET=1
+SB_FHS=1
 SB_MOUNT=()
 SB_RO_MOUNT=()
 SB_RO_MOUNT_TRY=()
@@ -63,6 +69,7 @@ while [[ $# -gt 0 ]]; do
     --no-vpn)        SB_VPN_PROVIDER=""; shift ;;
     --no-net)        SB_VPN_PROVIDER=""; SB_NET=0; shift ;;
     --headless)      SB_GUI=0; shift ;;
+    --no-fhs)        SB_FHS=0; shift ;;
     -h|--help)       usage; exit 0 ;;
     --)              shift; SB_CMD=("$@"); break ;;
     *) echo "unknown arg: $1" >&2; usage; exit 1 ;;

@@ -84,6 +84,19 @@ rec {
       command ? null
     , # Extra packages to put on PATH *inside* the sandbox.
       runtimeInputs ? [ ]
+    , # Put the base userland (coreutils, grep, sed, awk, tar, getopt, ...) on
+      # PATH inside the sandbox, and bind /bin/sh and /usr/bin/env. Scripts
+      # assume all of this exists; without it a wrapper around anything that
+      # shells out dies on its first pipeline. `runtimeInputs` and the package
+      # itself come first, so this never shadows the app's own tools.
+      baseTools ? true
+    , # Read-only binds of the host's FHS directories -- /bin, /usr/bin, /lib,
+      # /lib32, /lib64 -- for prebuilt binaries that hardcode them (an ELF
+      # interpreter at /lib64/ld-linux-x86-64.so.2, a `#!/bin/bash` shebang).
+      # On NixOS these hold a handful of symlinks into the store; on another
+      # distro they are most of the system, read-only. `baseTools` covers the
+      # common cases on its own, so turn this off if you want neither.
+      fhs ? true
     , # Host dirs exposed read-write and persistent, e.g. "$HOME/Downloads".
       # Each entry is a path, or { src; dest ? src; } to put it somewhere else
       # inside the sandbox. `src` is resolved against the HOST home and `dest`
@@ -137,7 +150,18 @@ rec {
 
       argv = if command != null then command else [ mainProgram ];
 
-      innerPath = lib.makeBinPath (lib.optional (package != null) package ++ runtimeInputs);
+      # The set a shell script expects to find: nixpkgs' own stdenv.initialPath,
+      # minus the build tools, plus the argument parsing and lookup helpers that
+      # scripts reach for (umu-run, for one, needs `getopt`).
+      baseToolPkgs = with pkgs; [
+        bashInteractive coreutils findutils diffutils
+        gnused gnugrep gawk gnutar gzip bzip2 xz file
+        which getopt
+      ];
+
+      innerPath = lib.makeBinPath (lib.optional (package != null) package
+        ++ runtimeInputs
+        ++ lib.optionals baseTools baseToolPkgs);
 
       # Only put on PATH by --run, so a debug shell has the basics to hand.
       debugPath = lib.makeBinPath (with pkgs; [ bashInteractive coreutils ]);
@@ -169,6 +193,11 @@ rec {
         (bashArray "SB_PASS_ENV" (map shQuote passEnv))
         (bashArray "SB_BWRAP_EXTRA" (map shQuote extraBwrapArgs))
         "SB_PATH=${shQuote innerPath}"
+        # /bin/sh is bash here for the same reason NixOS makes it bash: that is
+        # what a `#!/bin/sh` script on this machine was written against.
+        "SB_SH=${shQuote (lib.optionalString baseTools "${pkgs.bashInteractive}/bin/sh")}"
+        "SB_ENV_EXE=${shQuote (lib.optionalString baseTools (lib.getExe' pkgs.coreutils "env"))}"
+        "SB_FHS=${bool fhs}"
         "SB_HOME=${shQuote home}"
         "SB_GUI=${bool gui}"
         "SB_AUDIO=${bool audio}"

@@ -63,6 +63,8 @@ environment.systemPackages = [
 | `name` | package's main program | Name of the wrapper binary. |
 | `command` | `[ (getExe package) ]` | argv prefix, if you need more than the main program. |
 | `runtimeInputs` | `[ ]` | Extra packages on `PATH` *inside* the sandbox. |
+| `baseTools` | `true` | Put the base userland (coreutils, sed, grep, awk, tar, `getopt`, …) on the sandbox `PATH`, and provide `/bin/sh` and `/usr/bin/env`. |
+| `fhs` | `true` | Expose the host's `/bin`, `/usr/bin`, `/lib`, `/lib32` and `/lib64` read-only, for binaries that hardcode them. |
 | `mount` | `[ ]` | Host dirs exposed **read-write and persistent**. Created if missing. |
 | `roMount` | `[ ]` | Host paths exposed read-only. The source must exist. |
 | `env` | `{ }` | Environment set inside the sandbox. |
@@ -106,7 +108,34 @@ their absolute path. A path may not contain a `:` — that separates `src` from
 source is an error, unless the entry sets `try = true`, which skips the bind
 instead — useful for optional system paths.
 
-You don't have to list the basics. Every sandbox already gets the store,
+### What's in the sandbox already
+
+`baseTools` and `fhs` are on by default, and between them they cover what a
+program assumes about a Unix without ever being told:
+
+- **`baseTools`** puts a base userland on the sandbox `PATH` — `bash`,
+  `coreutils`, `findutils`, `diffutils`, `sed`, `grep`, `awk`, `tar`, `gzip`,
+  `bzip2`, `xz`, `file`, `which`, `getopt` — and binds `/bin/sh` and
+  `/usr/bin/env`. Nixpkgs has no metapackage for this; the list is `stdenv`'s
+  own `initialPath` without the build tools, plus the two lookup helpers.
+  Anything that shells out needs it: a launcher script dies on its first
+  pipeline otherwise, and umu's `umu-run` in particular fails on a missing
+  `getopt`. The app and `runtimeInputs` come first on `PATH`, so a package that
+  ships its own `tar` still wins.
+- **`fhs`** read-only-binds `/bin`, `/usr/bin`, `/lib`, `/lib32` and `/lib64`
+  from the host, where they exist. Prebuilt binaries hardcode these and never
+  consult `PATH`: `#!/bin/bash` shebangs, and the ELF interpreter at
+  `/lib64/ld-linux-x86-64.so.2` that a foreign `.so` or a game's own launcher
+  needs. On NixOS these are a handful of symlinks into the store (`/lib*` only
+  exists at all with `programs.nix-ld.enable`); **on another distro they are
+  most of the system** — read-only, but visible. Set `fhs = false` there if that
+  matters more than running foreign binaries.
+
+Neither one gives the sandbox anything writable, and neither exposes `$HOME`.
+If the host already has a `/bin/sh`, `fhs` supplies it and `baseTools` leaves it
+alone — bubblewrap can't bind a file over a path inside a read-only bind.
+
+You don't have to list the rest either. Every sandbox already gets the store,
 `/etc/ssl` and `/etc/fonts`, `/etc/machine-id`, `/etc/resolv.conf`, and — so
 that timezones and name resolution work at all — `/etc/localtime`,
 `/etc/zoneinfo`, `/etc/nsswitch.conf`, `/etc/hosts` and `/etc/os-release`, all
@@ -164,8 +193,9 @@ nix run '.#firefox' -- --run ls -la /home/user
 nix run '.#firefox-vpn' -- --run cat /etc/resolv.conf
 ```
 
-`bash` and coreutils are added to the sandbox `PATH` for `--run` only, so a
-debug shell has the basics even when the app's own closure is tiny — for
+`bash` and coreutils are added to the sandbox `PATH` for `--run` only, on top of
+whatever `baseTools` already put there, so a debug shell has the basics even
+with `baseTools = false` and a tiny app closure — for
 anything else (`curl`, `strace`, …) add it to `runtimeInputs`, or call it by
 store path. Everything after `--run` goes to that command, not to the wrapper.
 
@@ -356,10 +386,11 @@ nix run . -- --no-net --headless                  # isolated offline shell
 | `--no-vpn` | Use the host network directly. |
 | `--no-net` | No network at all. |
 | `--headless` | Drop X11/Wayland/PipeWire/GPU for maximum isolation. |
+| `--no-fhs` | Don't expose the host's `/bin`, `/usr/bin`, `/lib`, `/lib32`, `/lib64` read-only. |
 | `--sync` | Run vopono's one-time interactive Mullvad setup, then exit. |
 
 The CLI has no build-time knowledge of the app, so `PATH` inside is
-`/run/current-system/sw/bin` — the command has to be in `environment.systemPackages`
+`/run/current-system/sw/bin:/bin` — the command has to be in `environment.systemPackages`
 (wrappers built with the library don't have this problem; their closure is on
 `PATH` by construction).
 
